@@ -832,7 +832,7 @@
 
                 const { data, error } = await supabaseClient
                     .from('documents')
-                    .select('id, category, sub_category, title, audio_url, content, sync_data, source_name, source_image_url');
+                    .select('id, category, sub_category, title, audio_url, content, sync_data, updated_at, source_name, source_image_url');
 
                 if (error) throw error;
                 if (!data || data.length === 0) {
@@ -1129,12 +1129,89 @@
         function startPlaylistPlayback() {
             document.getElementById('main-view').style.display = 'none';
             document.getElementById('viewer-container').style.display = 'flex';
-            loadAndPlayIndex(currentPlaylistIndex);
+            openFreshAndPlay(currentPlaylistIndex);
+        }
+
+        // --- 재생할 문서의 최신 자료 받기 ---
+        // 목록은 처음 열 때 한 번만 받으므로, 그 뒤에 녹음을 바꾸면 새 소리에 옛 시각표(sync_data)가 붙었다.
+        // 그래서 문서를 틀 때 그 문서의 글·소리 주소·시각표를 함께 새로 받는다.
+        const FRESH_TIMEOUT_MS = 4000;   // 이만큼 기다려도 못 받으면 가지고 있던 자료로 재생
+        const PREFETCH_SEC = 20;         // 이어 듣기: 끝나기 이만큼 전에 다음 문서 자료를 미리 받음
+        let openToken = 0;               // 기다리는 사이 목록으로 나가거나 다른 문서를 틀었는지 확인용
+
+        // 최신 자료를 받아 doc에 넣는다. 못 받으면 doc을 그대로 둔다.
+        // canApply: 받은 뒤 넣어도 되는지 (늦게 온 자료가 재생 중인 문서의 자료를 바꾸지 않게)
+        async function refreshDoc(doc, canApply = () => true) {
+            let timer;
+            try {
+                const request = supabaseClient
+                    .from('documents')
+                    .select('content, audio_url, sync_data, updated_at')
+                    .eq('id', doc.id)
+                    .maybeSingle();
+                const timeout = new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(new Error('시간 초과')), FRESH_TIMEOUT_MS);
+                });
+                const { data, error } = await Promise.race([request, timeout]);
+                if (error) throw error;
+                // 소리 주소가 없어졌으면(그 사이 녹음을 지움) 이어 듣기가 멈추지 않게 가지고 있던 자료를 그대로 쓴다
+                if (data && data.audio_url && canApply()) Object.assign(doc, data);
+            } catch (e) {
+                console.log("최신 자료를 받지 못해 가지고 있던 자료로 재생합니다:", e);
+            } finally {
+                clearTimeout(timer);
+            }
+        }
+
+        // 소리 파일은 녹음을 바꿔도 주소가 같으므로, 주소 뒤에 표시를 붙여 브라우저가 옛 소리를 쓰지 않게 한다.
+        // updated_at은 '글'을 고친 시각이라 녹음만 바꾸면 그대로다. 그래서 시각표에서 만든 짧은 값도 함께 붙인다.
+        function freshAudioUrl(doc) {
+            if (!doc.audio_url) return '';
+            let hash = 0;
+            const syncText = JSON.stringify(doc.sync_data ?? '');
+            for (let i = 0; i < syncText.length; i++) hash = (hash * 31 + syncText.charCodeAt(i)) >>> 0;
+            try {
+                const url = new URL(doc.audio_url);
+                url.searchParams.set('v', `${doc.updated_at || ''}_${hash.toString(36)}`);
+                return url.href;
+            } catch (e) {
+                return doc.audio_url;
+            }
+        }
+
+        // 휴대폰 브라우저는 누른 순간에 play()를 불러야 소리를 허락한다. 자료를 기다리면 그 순간이 지나므로
+        // 먼저 아주 짧은 무음을 틀어 허락을 받아 둔다. (소리 8개짜리 빈 wav)
+        const SILENT_WAV = 'data:audio/wav;base64,UklGRiwAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQgAAACAgICAgICAgA==';
+
+        // 사용자가 눌러서 틀 때: 최신 자료를 받은 뒤 재생
+        async function openFreshAndPlay(index) {
+            const doc = currentPlaylist[index];
+            if (!doc) return;
+            const token = ++openToken;
+            const audio = document.getElementById('audioPlayer');
+            audio.ontimeupdate = null;
+            audio.onended = null;
+            audio.src = SILENT_WAV;
+            audio.play().catch(() => {});
+
+            document.getElementById('viewerTitle').textContent = doc.title;
+            document.getElementById('playlistStatus').style.display = 'none';
+            document.getElementById('lyricsContainer').textContent = '불러오는 중…';
+
+            await refreshDoc(doc, () => token === openToken);
+            if (token === openToken) loadAndPlayIndex(index);
+        }
+
+        // 이어 듣기·반복에서 다음에 재생할 순서. 없으면 -1
+        function nextPlaylistIndex() {
+            if (currentPlaylistIndex + 1 < currentPlaylist.length) return currentPlaylistIndex + 1;
+            return document.getElementById('repeatCheckbox').checked ? 0 : -1;
         }
 
         function loadAndPlayIndex(index) {
             if (index < 0 || index >= currentPlaylist.length) return;
             currentPlaylistIndex = index;
+            const token = ++openToken;
 
             const doc = currentPlaylist[index];
             const status = document.getElementById('playlistStatus');
@@ -1144,7 +1221,7 @@
             document.getElementById('viewerTitle').textContent = doc.title;
 
             const audio = document.getElementById('audioPlayer');
-            audio.src = doc.audio_url || '';
+            audio.src = freshAudioUrl(doc);
 
             const container = document.getElementById('lyricsContainer');
             container.innerHTML = '';
@@ -1226,10 +1303,19 @@
 
             const lines = document.querySelectorAll('.lyric-line');
             let rawSyncData = doc.sync_data;
+            let prefetchedIndex = -1;
 
             audio.ontimeupdate = () => {
                 if (!audio.duration || isNaN(audio.duration) || lines.length === 0) return;
                 const currentTime = audio.currentTime;
+
+                // 다음 문서 자료를 미리 받아 둔다. (끝난 뒤에 받으면 화면이 꺼진 휴대폰에서 이어 듣기가 끊길 수 있음)
+                const nextIndex = nextPlaylistIndex();
+                if (nextIndex >= 0 && nextIndex !== prefetchedIndex && audio.duration - currentTime <= PREFETCH_SEC) {
+                    prefetchedIndex = nextIndex;
+                    refreshDoc(currentPlaylist[nextIndex], () => token === openToken);
+                }
+
                 let activeIndex = 0;
 
                 if (rawSyncData && Array.isArray(rawSyncData) && rawSyncData.length === finalSentences.length) {
@@ -1269,16 +1355,12 @@
             };
 
             audio.onended = () => {
-                const isRepeat = document.getElementById('repeatCheckbox').checked;
-                if (currentPlaylistIndex + 1 < currentPlaylist.length) {
-                    loadAndPlayIndex(currentPlaylistIndex + 1);
+                const nextIndex = nextPlaylistIndex();
+                if (nextIndex >= 0) {
+                    loadAndPlayIndex(nextIndex);  // 자료는 미리 받아 두었으므로 기다리지 않고 바로 재생
                 } else {
-                    if (isRepeat) {
-                        loadAndPlayIndex(0);
-                    } else {
-                        alert("모든 곡의 재생이 완료되었습니다.");
-                        closeViewer();
-                    }
+                    alert("모든 곡의 재생이 완료되었습니다.");
+                    closeViewer();
                 }
             };
 
@@ -1311,7 +1393,9 @@
         }
 
         function closeViewer() {
+            openToken++;  // 자료를 기다리는 중이었으면 재생하지 않게
             const audio = document.getElementById('audioPlayer');
+            audio.ontimeupdate = null;
             audio.pause();
             audio.currentTime = 0;
             audio.onended = null;
